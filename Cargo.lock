@@ -2631,6 +2631,7 @@ name = "owlrscon"
 version = "0.1.0"
 dependencies = [
  "cubecl",
+ "cubecl-runtime",
  "cudarc",
  "image",
  "imageproc",

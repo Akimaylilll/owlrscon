@@ -8,12 +8,13 @@ mod sfm;
 mod texture;
 mod tracks;
 mod types;
+mod utils;
 
 use matching::{extract_features, match_all_pairs};
 use mvs::run_mvs_dense;
 use sfm::run_incremental_sfm;
 use tracks::{build_tracks, visualize_track_coverage_graph};
-use types::{Paths, RATIO_THRESHOLD};
+use types::{Paths, NN_K, RATIO_THRESHOLD};
 
 use std::fs;
 use std::time::Instant;
@@ -189,7 +190,7 @@ fn main() {
         return;
     }
 
-    let matches = match_all_pairs(&features, RATIO_THRESHOLD, &out.matches_cache_dir());
+    let matches = match_all_pairs(&features, NN_K, RATIO_THRESHOLD, &out.matches_cache_dir());
     if stage <= Stage::Matches {
         let total_elapsed = total_start.elapsed();
         println!("\nTotal time: {:.2}s", total_elapsed.as_secs_f32());

@@ -1,6 +1,10 @@
 use sift_cubecl::KeyPoint;
 
 pub(crate) const RATIO_THRESHOLD: f32 = 0.8;
+/// 互最近邻（MNN）匹配保留的邻居数 K：双方都出现在对方 top-K 里才接受。
+/// K=1 最严格（真·互最近邻），K 越大匹配越宽松、越多。仅用于主匹配路径；
+/// 引导匹配增补仍用 RATIO_THRESHOLD。上限受 matching.rs 的 MAX_K 限制。
+pub(crate) const NN_K: usize = 3;
 pub(crate) const DISTANCE_THRESHOLD: f32 = 0.7;
 pub(crate) const GUIDED_EPIPOLAR_THRESHOLD_PX: f64 = 4.0;
 pub(crate) const MIN_TRACK_LENGTH: usize = 2;
