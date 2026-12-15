@@ -57,6 +57,15 @@ enum Stage {
     All,
 }
 
+/// 解析 -submodels 参数为原始整数（默认 0 = 自动）：<=0 自动按每子模型上限算个数、
+/// 1 单模型、>=2 手动指定 N 个子模型。非法值回退 0（自动）。
+fn parse_submodels(s: &str) -> i64 {
+    s.parse::<i64>().unwrap_or_else(|_| {
+        eprintln!("Invalid -submodels '{}' (expect integer), defaulting to 0 (auto)", s);
+        0
+    })
+}
+
 fn parse_stage(s: &str) -> Stage {
     match s.to_lowercase().as_str() {
         "features" | "sift" => Stage::Features,
@@ -89,12 +98,13 @@ fn is_newer_than(a: &str, b: &str) -> bool {
     }
 }
 
-fn parse_args() -> (String, i32, Stage, String, bool) {
+fn parse_args() -> (String, i32, Stage, String, bool, i64) {
     let mut dir = String::from("./images");
     let mut out = String::from("./out");
     let mut first_octave: i32 = 0;
     let mut stage = Stage::Mvs;
     let mut force = false;
+    let mut submodels: i64 = 0;
 
     let args: Vec<String> = std::env::args().collect();
     for arg in args.iter().skip(1) {
@@ -126,13 +136,17 @@ fn parse_args() -> (String, i32, Stage, String, bool) {
                 None => eprintln!("Missing value for -stage"),
             },
             "-force" | "-f" => force = true,
+            "-submodels" => match value {
+                Some(v) => submodels = parse_submodels(v),
+                None => eprintln!("Missing value for -submodels"),
+            },
             other => {
                 eprintln!("Unknown argument: {}", other);
             }
         }
     }
 
-    (dir, first_octave, stage, out, force)
+    (dir, first_octave, stage, out, force, submodels)
 }
 
 /// 从 dense.ply（稠密点云）重建网格 → mesh.obj。
@@ -169,7 +183,7 @@ fn build_mesh_from_dense_ply(out: &Paths) {
 fn main() {
     let total_start = Instant::now();
 
-    let (image_dir, first_octave, stage, out_dir, force) = parse_args();
+    let (image_dir, first_octave, stage, out_dir, force, submodels) = parse_args();
 
     backend::init();
 
@@ -220,7 +234,7 @@ fn main() {
     if sfm_fresh {
         println!("  [skip] SfM: sparse.ply/camera_poses.json 已是最新（-force 强制重跑）");
     } else {
-        run_incremental_sfm(&matches, &features, &tracks, &paths, &out);
+        run_incremental_sfm(&matches, &features, &tracks, &paths, &out, submodels);
     }
     if stage <= Stage::Sfm {
         let total_elapsed = total_start.elapsed();

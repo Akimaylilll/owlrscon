@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sift_cubecl::{KeyPoint, Sift, SiftParams};
 
 use crate::imgproc::{feature_dimensions, MAX_IMAGE_DIMENSION};
-use crate::sfm::{ransac_fundamental, RANSAC_ITERATIONS, RANSAC_THRESHOLD_PX};
+use crate::sfm::{ransac_fundamental, MAGSAC_SIGMA_MAX_PX, RANSAC_ITERATIONS};
 use crate::types::{ImageFeatures, DISTANCE_THRESHOLD, GUIDED_EPIPOLAR_THRESHOLD_PX};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +138,18 @@ fn bucket_keypoints(
     (out_k, out_d)
 }
 
+/// 把描述子 L2 归一化到单位范数（SIFT 描述子距离度量要求）。纯归一化是幂等的：
+/// 若 sift_cubecl 已归一化则无副作用；若未归一化（原始梯度直方图），距离会被描述子
+/// 幅度主导——最近邻/次近邻几乎等距，Lowe 比率检验会全灭（0 匹配）。这里兜底归一化。
+fn l2_normalize_descriptor(d: &mut [f32]) {
+    let norm: f32 = d.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-12 {
+        for v in d.iter_mut() {
+            *v /= norm;
+        }
+    }
+}
+
 pub(crate) fn extract_features(paths: &[String], first_octave: i32, cache_dir: &str) -> Vec<ImageFeatures> {
     fs::create_dir_all(cache_dir).expect("Failed to create features_cache directory");
 
@@ -224,6 +236,14 @@ pub(crate) fn extract_features(paths: &[String], first_octave: i32, cache_dir: &
 
     results.sort_by(|a, b| a.path.cmp(&b.path));
 
+    // 兜底 L2 归一化：缓存里可能是 sift_cubecl 直接输出的原始描述子，未归一化时
+    // 距离度量失效、比率检验全灭。归一化后再进入匹配。
+    for f in results.iter_mut() {
+        for d in f.descriptors.iter_mut() {
+            l2_normalize_descriptor(d);
+        }
+    }
+
     let elapsed = start.elapsed();
     println!(
         "Feature extraction completed in {:.2}s ({} cached, {} computed)",
@@ -303,7 +323,10 @@ struct ImageGpu {
 const NNK_THREADS: u32 = 64;
 
 /// Maximum number of neighbor slots kept inside the kernel.
-const MAX_K: usize = 8;
+///
+/// 只需要 top-3（Lowe 比率检验用 top-2、反向互近邻用 top-3）；之前设 8 槽并配
+/// 8 层 `else if` 插入排序，反而触发了 cubecl 0.10 的复杂控制流错编译（输出全 0）。
+const MAX_K: usize = 3;
 
 /// Brute-force K-NN descriptor matching (cubecl kernel).
 ///
@@ -311,184 +334,77 @@ const MAX_K: usize = 8;
 ///
 /// * `queries` - Query descriptors in dimension-major layout `[dim * num_query]`.
 /// * `db` - Database descriptors in row-major layout `[num_db * dim]`.
+/// * `num_query` - Number of query descriptors.
 /// * `dim` - Descriptor dimensionality.
 /// * `num_db` - Number of database descriptors.
 /// * `topk_id` - Output buffer for the top-K neighbor ids, length
 ///   `num_query * MAX_K`.
 /// * `topk_dist` - Output buffer for the top-K distances (ascending), length
 ///   `num_query * MAX_K`. Unfilled slots are written as `+INF`.
+///
+/// 注意：查询数必须由宿主显式传入（`num_query`），不能核内用 `queries.len() / dim`
+/// 推算——cubecl 0.10 对 `launch_unchecked` + `ArrayArg::from_raw_parts` 下核内
+/// `Array::len()` 不可靠（曾致 `nq` 算成 0，`if q < nq` 恒假 → 全核不写输出，
+/// 读回全 0 距离）。mvs.rs 已证模式一律显式传 usize 长度参数。
 #[cube(launch_unchecked)]
-fn nnk_match_kernel<F: Float>(
-    queries: &Array<F>,
-    db: &Array<F>,
-    dim: u32,
-    num_db: u32,
+fn nnk_match_kernel(
+    queries: &Array<f32>,
+    db: &Array<f32>,
+    num_query: usize,
+    dim: usize,
+    num_db: usize,
     topk_id: &mut Array<u32>,
-    topk_dist: &mut Array<F>,
+    topk_dist: &mut Array<f32>,
 ) {
     let q = ABSOLUTE_POS;
-    let dim_us = usize::cast_from(dim);
-    let nq = queries.len() / dim_us;
-    if q < nq {
-        // 升序 top-8（d0 ≤ d1 ≤ … ≤ d7，id 同步）。空槽用 +INF（而非 f32::MAX），
-        // 这样 sqrt 后仍为 +INF，宿主端 `is_finite` 才能正确剔除未填满的槽
-        // （sqrt(f32::MAX) ≈ 1.84e19 是有限值，会漏判）。
+    if q < num_query {
+        // 升序 top-3（d0 ≤ d1 ≤ d2，id 同步）。空槽用大哨兵 1e30，宿主端 `d < 1e29` 剔除。
+        // 全程用具体 f32（非泛型 F: Float）：mvs.rs 已证正确的 census/pm 内核全是具体类型、
+        // 启动只有 `::<BackendRuntime>`；泛型 `F: Float` 虽能编译，但在 cubecl 0.10 上会
+        // 错编译成恒 0（`F::new`/`+=`/比较全部产出 0），这正是本轮 d0 恒 0 的根因。
         let mut id0 = 0u32;
         let mut id1 = 0u32;
         let mut id2 = 0u32;
-        let mut id3 = 0u32;
-        let mut id4 = 0u32;
-        let mut id5 = 0u32;
-        let mut id6 = 0u32;
-        let mut id7 = 0u32;
-        let mut d0 = F::new(f32::INFINITY);
-        let mut d1 = F::new(f32::INFINITY);
-        let mut d2 = F::new(f32::INFINITY);
-        let mut d3 = F::new(f32::INFINITY);
-        let mut d4 = F::new(f32::INFINITY);
-        let mut d5 = F::new(f32::INFINITY);
-        let mut d6 = F::new(f32::INFINITY);
-        let mut d7 = F::new(f32::INFINITY);
+        let mut d0 = 1.0e30f32;
+        let mut d1 = 1.0e30f32;
+        let mut d2 = 1.0e30f32;
 
+        // 单累加器串行求和（与 mvs.rs census_cost 一致的最简形式）。
         for j in 0..num_db {
-            let j_us = usize::cast_from(j);
-            let db_base = j_us * dim_us;
-
-            // 4 路累加器展开：拆开 `acc += d*d` 的串行 FMA 依赖链，提升指令级并行。
-            // 求和顺序固定（a0 累加 4k 组与余数项，最后 a0+a1+a2+a3），保持跨机器
-            // 逐位一致（确定性）。
-            let mut a0 = F::new(0.0f32);
-            let mut a1 = F::new(0.0f32);
-            let mut a2 = F::new(0.0f32);
-            let mut a3 = F::new(0.0f32);
-
-            let num4 = dim / 4;
-            for kk4 in 0..num4 {
-                let kk = kk4 * 4;
-                let k_us = usize::cast_from(kk);
-                let x0 = queries[k_us * nq + q] - db[db_base + k_us];
-                let x1 = queries[(k_us + 1) * nq + q] - db[db_base + k_us + 1];
-                let x2 = queries[(k_us + 2) * nq + q] - db[db_base + k_us + 2];
-                let x3 = queries[(k_us + 3) * nq + q] - db[db_base + k_us + 3];
-                a0 += x0 * x0;
-                a1 += x1 * x1;
-                a2 += x2 * x2;
-                a3 += x3 * x3;
+            let db_base = j * dim;
+            let mut acc = 0.0f32;
+            for k in 0..dim {
+                let x = queries[k * num_query + q] - db[db_base + k];
+                acc += x * x;
             }
 
-            // dim 不是 4 的倍数时的余数项并入 a0（128 维时 num4=32，无余数）。
-            let start = num4 * 4;
-            for kk in start..dim {
-                let k_us = usize::cast_from(kk);
-                let x = queries[k_us * nq + q] - db[db_base + k_us];
-                a0 += x * x;
-            }
-
-            let acc = a0 + a1 + a2 + a3;
-
-            // 插入排序式维护升序 top-8：把 acc 插到正确位置，比它大的槽整体后移。
-            // 严格 `<` 保证并列时保留先到者，确定性与旧「替换最大值」策略一致。
+            // 3 级插入排序（严格 `<` 保证并列时保留先到者，确定性）。
             if acc < d0 {
-                d7 = d6;
-                id7 = id6;
-                d6 = d5;
-                id6 = id5;
-                d5 = d4;
-                id5 = id4;
-                d4 = d3;
-                id4 = id3;
-                d3 = d2;
-                id3 = id2;
                 d2 = d1;
                 id2 = id1;
                 d1 = d0;
                 id1 = id0;
                 d0 = acc;
-                id0 = j;
+                id0 = u32::cast_from(j);
             } else if acc < d1 {
-                d7 = d6;
-                id7 = id6;
-                d6 = d5;
-                id6 = id5;
-                d5 = d4;
-                id5 = id4;
-                d4 = d3;
-                id4 = id3;
-                d3 = d2;
-                id3 = id2;
                 d2 = d1;
                 id2 = id1;
                 d1 = acc;
-                id1 = j;
+                id1 = u32::cast_from(j);
             } else if acc < d2 {
-                d7 = d6;
-                id7 = id6;
-                d6 = d5;
-                id6 = id5;
-                d5 = d4;
-                id5 = id4;
-                d4 = d3;
-                id4 = id3;
-                d3 = d2;
-                id3 = id2;
                 d2 = acc;
-                id2 = j;
-            } else if acc < d3 {
-                d7 = d6;
-                id7 = id6;
-                d6 = d5;
-                id6 = id5;
-                d5 = d4;
-                id5 = id4;
-                d4 = d3;
-                id4 = id3;
-                d3 = acc;
-                id3 = j;
-            } else if acc < d4 {
-                d7 = d6;
-                id7 = id6;
-                d6 = d5;
-                id6 = id5;
-                d5 = d4;
-                id5 = id4;
-                d4 = acc;
-                id4 = j;
-            } else if acc < d5 {
-                d7 = d6;
-                id7 = id6;
-                d6 = d5;
-                id6 = id5;
-                d5 = acc;
-                id5 = j;
-            } else if acc < d6 {
-                d7 = d6;
-                id7 = id6;
-                d6 = acc;
-                id6 = j;
-            } else if acc < d7 {
-                d7 = acc;
-                id7 = j;
+                id2 = u32::cast_from(j);
             }
         }
 
-        // 写回：每个查询固定 8 槽（常量偏移，升序），宿主端过滤 +INF 后截断到 k。
-        let base = q * 8;
+        // 写回：每查询固定 3 槽（常量偏移，升序），宿主端过滤哨兵后截断到 k。
+        let base = q * 3;
         topk_id[base] = id0;
         topk_id[base + 1] = id1;
         topk_id[base + 2] = id2;
-        topk_id[base + 3] = id3;
-        topk_id[base + 4] = id4;
-        topk_id[base + 5] = id5;
-        topk_id[base + 6] = id6;
-        topk_id[base + 7] = id7;
         topk_dist[base] = d0.sqrt();
         topk_dist[base + 1] = d1.sqrt();
         topk_dist[base + 2] = d2.sqrt();
-        topk_dist[base + 3] = d3.sqrt();
-        topk_dist[base + 4] = d4.sqrt();
-        topk_dist[base + 5] = d5.sqrt();
-        topk_dist[base + 6] = d6.sqrt();
-        topk_dist[base + 7] = d7.sqrt();
     }
 }
 
@@ -528,14 +444,15 @@ fn nnk_match(
     let dist_handle = client.empty(num_query * MAX_K * core::mem::size_of::<f32>());
 
     unsafe {
-        nnk_match_kernel::launch_unchecked::<f32, crate::backend::BackendRuntime>(
+        nnk_match_kernel::launch_unchecked::<crate::backend::BackendRuntime>(
             client,
             CubeCount::Static(num_query.div_ceil(NNK_THREADS as usize) as u32, 1, 1),
             CubeDim::new_1d(NNK_THREADS),
             ArrayArg::from_raw_parts(query_t.clone(), num_query * dim),
             ArrayArg::from_raw_parts(db_row.clone(), num_db * dim),
-            dim as u32,
-            num_db as u32,
+            num_query,
+            dim,
+            num_db,
             ArrayArg::from_raw_parts(id_handle.clone(), num_query * MAX_K),
             ArrayArg::from_raw_parts(dist_handle.clone(), num_query * MAX_K),
         );
@@ -555,7 +472,8 @@ fn nnk_match(
             let mut v: Vec<(usize, f32)> = (0..MAX_K)
                 .filter_map(|t| {
                     let d = dists[base + t];
-                    if d.is_finite() {
+                    // 哨兵：核内空槽写 1e30 → sqrt 后 ~1e15，真实归一化描述子距离 < 2.0。
+                    if d < 1.0e29 {
                         Some((ids[base + t] as usize, d))
                     } else {
                         None
@@ -569,23 +487,31 @@ fn nnk_match(
         .collect()
 }
 
-/// Mutual K-nearest-neighbor (MNN) matching.
+/// Mutual K-nearest-neighbor (MNN) matching with a Lowe ratio test.
+///
+/// 每个查询关键点只保留**最近邻**，并做过滤：
+/// 1. 距离阈值：最近邻描述子距离必须 < `distance_threshold`；
+/// 2. Lowe 比率检验：最近邻距离必须 < `ratio_threshold * 次近邻距离`，否则视为
+///    重复纹理造成的歧义匹配并丢弃；
+/// 3. 互近邻：反向 top-k 邻域包含该关键点（比严格互最近邻宽松，保留更多有效匹配）。
+///
+/// 之前没有比率检验，重复纹理（航拍农田/房顶/树林）会让每个关键点产生大量虚假
+/// 匹配（每对 ~22K），把并查集连成巨型连通分量 → build_tracks 产出 0 条 track。
 ///
 /// # Arguments
 ///
 /// * `client` - Backend client used to launch kernels and read back results.
 /// * `a` / `b` - GPU descriptor caches for the two images, each containing both
 ///   row-major and dimension-major handles.
-/// * `k` - Number of neighbors kept for mutual KNN. A pair is accepted only if
-///   both sides include each other in their top-`k`.
-/// * `distance_threshold` - Absolute distance threshold. Recommended to keep;
-///   set to `f32::MAX` to fall back to pure MNN without distance filtering.
+/// * `k` - 读取的近邻数（至少 2，用于比率检验）。
+/// * `distance_threshold` - Absolute distance threshold.
+/// * `ratio_threshold` - Lowe 比率阈值（越小越严格）。
 ///
 /// # Returns
 ///
-/// A vector of `(query_index, database_index)` pairs that are mutual top-`k`
-/// neighbors and whose distance is below `distance_threshold`. Returns an empty
-/// vector if either side has no descriptors.
+/// A vector of `(query_index, database_index)` 1:1 pairs that pass the ratio +
+/// distance + mutual tests. Returns an empty vector if either side has no
+/// descriptors.
 ///
 /// # Panics
 ///
@@ -597,13 +523,46 @@ fn mutual_knn(
     b: &ImageGpu,
     k: usize,
     distance_threshold: f32,
+    ratio_threshold: f32,
 ) -> Vec<(usize, usize)> {
     if a.num == 0 || b.num == 0 {
         return Vec::new();
     }
-    let nn_q = nnk_match(client, &a.transposed, &b.row, a.num, b.num, a.dim, k);
-    let nn_db = nnk_match(client, &b.transposed, &a.row, b.num, a.num, b.dim, k);
+    // 需要至少 2 个近邻做 Lowe 比率检验。
+    let kk = k.max(2);
+    let nn_q = nnk_match(client, &a.transposed, &b.row, a.num, b.num, a.dim, kk);
+    let nn_db = nnk_match(client, &b.transposed, &a.row, b.num, a.num, b.dim, kk);
 
+    // 一次性诊断：只对第一对打印描述子区分度统计（d0/d1 分布），用于判断 0 匹配是
+    // 描述子未归一化还是场景/描述子本身不具区分度。确认后此段可删。
+    static DIAG_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !DIAG_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let mut below = 0usize;
+        let mut ratio_hist = [0usize; 10]; // <0.1, 0.2, ..., 0.9, >=0.9
+        let mut d0_acc = 0.0f64;
+        for neighs in nn_q.iter() {
+            if let Some(&(_, d0)) = neighs.first() {
+                if d0 < distance_threshold {
+                    below += 1;
+                    d0_acc += d0 as f64;
+                    let r = match neighs.get(1) {
+                        Some(&(_, d1)) if d1 > 0.0 => (d0 / d1) as f64,
+                        _ => 0.0,
+                    };
+                    let b = ((r * 10.0) as usize).min(9);
+                    ratio_hist[b] += 1;
+                }
+            }
+        }
+        let mean_d0 = if below > 0 { d0_acc / below as f64 } else { 0.0 };
+        println!(
+            "[diag] mutual_knn first pair: queries={} d0<{:.2}={} mean_d0={:.4} ratio_hist[<.1,.2,.3,.4,.5,.6,.7,.8,.9,>=.9]={:?}",
+            nn_q.len(), distance_threshold, below, mean_d0, ratio_hist
+        );
+    }
+
+    // 反向邻接：每个 b 关键点 j 记录其 top-k 邻里的 a 关键点 i（互近邻判定用）。
+    // 用 top-k 而非最近邻，避免「正向有区分度、反向恰好不是最近」的有效匹配被误删。
     let mut reverse: HashMap<usize, std::collections::HashSet<usize>> = HashMap::new();
     for (j, neighs) in nn_db.iter().enumerate() {
         for (i, _) in neighs {
@@ -613,11 +572,26 @@ fn mutual_knn(
 
     let mut out = Vec::new();
     for (i, neighs) in nn_q.iter().enumerate() {
-        for (j, dist) in neighs {
-            if *dist < distance_threshold && reverse.get(j).map_or(false, |s| s.contains(&i)) {
-                out.push((i, *j));
+        let &(j0, d0) = match neighs.first() {
+            Some(v) => v,
+            None => continue,
+        };
+        if d0 >= distance_threshold {
+            continue;
+        }
+        // Lowe 比率检验：次近邻过近 → 歧义（重复纹理）→ 丢弃整条查询。
+        // d1==0（两条描述子完全相同）时 ratio*d1=0，d0>=0 恒真 → 同样丢弃。
+        if let Some(&(_, d1)) = neighs.get(1) {
+            if d0 >= ratio_threshold * d1 {
+                continue;
             }
         }
+        // 互近邻：反向 top-k 邻域里 b 关键点 j0 必须把 a 关键点 i 列为邻居，
+        // 即 reverse[i] ∋ j0 ⟺ i ∈ nn_db[j0]。不要求严格最近，保留更多有效匹配。
+        if !reverse.get(&i).map_or(false, |s| s.contains(&j0)) {
+            continue;
+        }
+        out.push((i, j0));
     }
     out
 }
@@ -800,8 +774,8 @@ fn guided_matching(
 /// * `features` - Features of all images.
 /// * `k` - Number of neighbors kept for mutual KNN. A pair is accepted only if
 ///   both sides include each other in their top-`k`.
-/// * `ratio_threshold` - Lowe ratio threshold, used only for guided matching
-///   augmentation.
+/// * `ratio_threshold` - Lowe ratio threshold, used for the mutual-KNN ratio
+///   test and for guided matching augmentation.
 /// * `cache_dir` - Directory used to cache the matching results.
 ///
 /// # Returns
@@ -853,9 +827,69 @@ pub(crate) fn match_all_pairs(
         })
         .collect();
 
+    // 一次性上传自检：读回 image0 的 GPU 描述子，核对 flatten/transpose/上传/读回是否完好。
+    // 若 row[:8] 与宿主 desc0[:8] 一致而 GPU 匹配距离仍全 0，则 bug 在核（而非上传）。
+    if let (Some(f0), Some(g0)) = (features.first(), gpus.first()) {
+        if !f0.descriptors.is_empty() {
+            let row_back = client.read_one(g0.row.clone()).expect("read row back");
+            let t_back = client.read_one(g0.transposed.clone()).expect("read transposed back");
+            let rows: &[f32] = f32::from_bytes(&row_back);
+            let ts: &[f32] = f32::from_bytes(&t_back);
+            let d0_host = &f0.descriptors[0];
+            let n = 8.min(d0_host.len()).min(rows.len()).min(ts.len());
+            println!(
+                "[diag-upload] img0 num={} dim={} host_desc0[:{}]={:?}",
+                g0.num,
+                g0.dim,
+                n,
+                &d0_host[..n]
+            );
+            println!("[diag-upload]   row[:{}]={:?}", n, &rows[..n]);
+            println!("[diag-upload]   transposed[:{}]={:?}", n, &ts[..n]);
+        }
+    }
+
     let all_matches: Vec<Match> = pairs
         .par_iter()
         .flat_map(|&(i, j)| {
+            // 一次性 CPU 参照：直接用（已 L2 归一化的）描述子在 CPU 上算 query0 的
+            // 最近/次近距离，与 GPU 侧 [diag] 对比。若 CPU d0 明显 >0 而 GPU d0≈0，
+            // 说明 GPU 核/上传坏；若 CPU d0 也≈0，说明描述子本身退化。
+            static CPU_REF_ONCE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !CPU_REF_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let dq = &features[i].descriptors;
+                let db = &features[j].descriptors;
+                if !dq.is_empty() && !db.is_empty() {
+                    let q0 = &dq[0];
+                    let mut best = f32::INFINITY;
+                    let mut second = f32::INFINITY;
+                    for dd in db.iter() {
+                        let mut s = 0.0f32;
+                        for k in 0..q0.len().min(dd.len()) {
+                            let x = q0[k] - dd[k];
+                            s += x * x;
+                        }
+                        let d = s.sqrt();
+                        if d < best {
+                            second = best;
+                            best = d;
+                        } else if d < second {
+                            second = d;
+                        }
+                    }
+                    let ratio = if second > 0.0 { best / second } else { 0.0 };
+                    println!(
+                        "[diag-cpu] pair ({i},{j}) query0: d0={:.4} d1={:.4} ratio={:.4} (db={} desc, dim={})",
+                        best,
+                        second,
+                        ratio,
+                        db.len(),
+                        q0.len()
+                    );
+                }
+            }
+
             let cache_path = format!("{}/{}_{}.json", cache_dir, i, j);
 
             if let Ok(data) = fs::read_to_string(&cache_path) {
@@ -876,7 +910,8 @@ pub(crate) fn match_all_pairs(
                 }
             }
 
-            let cross_matches = mutual_knn(&client, &gpus[i], &gpus[j], k, DISTANCE_THRESHOLD);
+            let cross_matches =
+                mutual_knn(&client, &gpus[i], &gpus[j], k, DISTANCE_THRESHOLD, ratio_threshold);
 
             if cross_matches.len() < 8 {
                 let empty = CachedPairMatches {
@@ -905,9 +940,8 @@ pub(crate) fn match_all_pairs(
                 })
                 .collect();
 
-            let sampson_threshold = RANSAC_THRESHOLD_PX * RANSAC_THRESHOLD_PX;
             let (f_mat, inliers) =
-                ransac_fundamental(&pts_i, &pts_j, RANSAC_ITERATIONS, sampson_threshold);
+                ransac_fundamental(&pts_i, &pts_j, RANSAC_ITERATIONS, MAGSAC_SIGMA_MAX_PX);
 
             ransac_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
