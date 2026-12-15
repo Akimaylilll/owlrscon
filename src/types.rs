@@ -63,6 +63,9 @@ impl Paths {
     pub(crate) fn ortho_tif(&self) -> String {
         self.join("ortho.tif")
     }
+    pub(crate) fn ortho_cheap_png(&self) -> String {
+        self.join("ortho_cheap.png")
+    }
     pub(crate) fn ortho_preview_png(&self) -> String {
         self.join("ortho_preview.png")
     }

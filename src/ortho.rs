@@ -806,3 +806,776 @@ fn generate_ortho(cams: &[Cam], verts: &[Vector3<f64>], tris: &[[usize; 3]], out
         }
     }
 }
+
+/// Minimal camera model used by the cheap orthophoto pipeline:
+/// world-to-camera pose + full-resolution intrinsics + source image path.
+///
+/// The extrinsic convention matches `pixel_to_ground` / `world_to_pixel`:
+/// a world point `X` maps to camera coordinates as `x_c = R · X + t`, so the
+/// camera center in world coordinates is `C = −Rᵀ · t`.
+///
+/// Intrinsics are given at the **full image resolution** (i.e. `w × h`), not
+/// at the feature resolution — `load_cheap_cams` rescales `f`/`cx`/`cy` from
+/// the JSON's feature-resolution values before constructing this struct.
+struct CheapCam {
+    /// World-to-camera rotation matrix `R` (3×3, orthonormal).
+    r: Matrix3<f64>,
+
+    /// World-to-camera translation vector `t`; camera center is `−Rᵀ · t`.
+    t: Vector3<f64>,
+
+    /// Focal length in pixels at full resolution (`w × h`).
+    f: f64,
+
+    /// Principal point `x` coordinate in pixels at full resolution.
+    cx: f64,
+
+    /// Principal point `y` coordinate in pixels at full resolution.
+    cy: f64,
+
+    /// Path to the source image on disk; used to read pixel colors during
+    /// ortho accumulation and to match pose entries to images.
+    path: String,
+
+    /// Source image width in pixels (full resolution).
+    w: u32,
+
+    /// Source image height in pixels (full resolution).
+    h: u32,
+}
+
+/// Parses `camera_poses.json` (same keys as `load_cams` above:
+/// `poses[i].{image,R,t,f,cx,cy}`).
+///
+/// `f`/`cx`/`cy` in the JSON are given at the feature resolution and are
+/// rescaled to the full image resolution. Intrinsics are read per image, and
+/// entries whose image is missing are skipped.
+///
+/// # Parameters
+/// - `paths`: file paths of the input images; used both to match each pose
+///   entry to an image (by substring match on `image`) and to read the full
+///   image dimensions;
+/// - `out`: project output paths; `out.camera_poses_json()` is the JSON file
+///   to read.
+///
+/// # Returns
+/// - A vector of `CheapCam` in pose order, one per successfully parsed and
+///   matched pose entry. Empty if the JSON file cannot be read/parsed, has
+///   fewer than 2 poses, or no pose entry matches a known image.
+///
+/// # Notes
+/// - Single-camera assumption: `cx`/`cy` are taken from the first pose
+///   (same as `load_cams`), then scaled by the per-image resolution factor;
+/// - `f` defaults to `1.2 * max(w, h)` if missing;
+/// - Per-image scale factors `sx = w / fw`, `sy = h / fh` are derived from
+///   `crate::imgproc::feature_dimensions(w, h)`;
+/// - Entries missing `image`, `R`, or `t` are skipped silently.
+fn load_cheap_cams(paths: &[String], out: &crate::types::Paths) -> Vec<CheapCam> {
+    let Ok(s) = fs::read_to_string(out.camera_poses_json()) else {
+        return Vec::new();
+    };
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(&s) else {
+        return Vec::new();
+    };
+    let Some(poses) = data["poses"].as_array() else {
+        return Vec::new();
+    };
+    if poses.len() < 2 {
+        return Vec::new();
+    }
+
+    // 单相机假设：cx/cy 取首个 pose（同 load_cams）。
+    let jcx = poses[0]["cx"].as_f64().unwrap_or(0.0);
+    let jcy = poses[0]["cy"].as_f64().unwrap_or(0.0);
+
+    let mut cams = Vec::new();
+    for pv in poses {
+        let Some(fname) = pv["image"].as_str() else {
+            continue;
+        };
+        let Some(img_idx) = paths.iter().position(|p| p.contains(fname)) else {
+            continue;
+        };
+        let Ok((w, h)) = image::image_dimensions(&paths[img_idx]) else {
+            continue;
+        };
+        let (fw, fh) = crate::imgproc::feature_dimensions(w, h);
+        let sx = w as f64 / fw as f64;
+        let sy = h as f64 / fh as f64;
+        let f_full = pv["f"].as_f64().unwrap_or(1.2 * w.max(h) as f64) * sx;
+
+        let r = match pv["R"].as_array().and_then(|ra| {
+            Some(Matrix3::new(
+                ra[0][0].as_f64()?, ra[0][1].as_f64()?, ra[0][2].as_f64()?,
+                ra[1][0].as_f64()?, ra[1][1].as_f64()?, ra[1][2].as_f64()?,
+                ra[2][0].as_f64()?, ra[2][1].as_f64()?, ra[2][2].as_f64()?,
+            ))
+        }) {
+            Some(m) => m,
+            None => continue,
+        };
+        let t = match pv["t"].as_array().and_then(|ta| {
+            Some(Vector3::new(ta[0].as_f64()?, ta[1].as_f64()?, ta[2].as_f64()?))
+        }) {
+            Some(v) => v,
+            None => continue,
+        };
+
+        cams.push(CheapCam {
+            r,
+            t,
+            f: f_full,
+            cx: jcx * sx,
+            cy: jcy * sy,
+            path: paths[img_idx].clone(),
+            w,
+            h,
+        });
+    }
+    cams
+}
+
+/// Loads sparse 3D points from a PLY file at `out.sparse_ply()`.
+///
+/// Parses the ASCII PLY body by skipping the 10-line header and reading
+/// whitespace-separated lines of the form `x y z r g b ...` (at least 6
+/// columns). Points whose RGB is exactly `(255, 0, 0)` (pure red) are
+/// treated as error/invalid markers and skipped; the remaining points are
+/// returned as `(x, y, z)` tuples.
+///
+/// # Parameters
+/// - `out`: project output paths; `out.sparse_ply()` is the PLY file to
+///   read.
+///
+/// # Returns
+/// - A vector of `(x, y, z)` coordinates for every valid point, in file
+///   order. Empty if the file cannot be read, has no body lines, or every
+///   line fails to parse.
+///
+/// # Notes
+/// - The 10-line header skip is hard-coded, matching the fixed header
+///   layout of the PLY files written by this project;
+/// - Lines with fewer than 6 columns, or with non-numeric `x`/`y`/`z`,
+///   are silently skipped;
+/// - The `(255, 0, 0)` filter is the project's convention for marking
+///   invalid points (e.g. failed triangulation) in the sparse cloud.
+fn load_sparse_points(out: &crate::types::Paths) -> Vec<(f64, f64, f64)> {
+    let mut pts = Vec::new();
+    if let Ok(sp) = fs::read_to_string(out.sparse_ply()) {
+        for line in sp.lines().skip(10) {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            if p.len() >= 6 {
+                if p[3] == "255" && p[4] == "0" && p[5] == "0" {
+                    continue;
+                }
+                if let (Ok(x), Ok(y), Ok(z)) = (p[0].parse(), p[1].parse(), p[2].parse()) {
+                    pts.push((x, y, z));
+                }
+            }
+        }
+    }
+    pts
+}
+
+/// Builds a dense Digital Surface Model (DSM) raster from sparse 3D points.
+///
+/// # Algorithm
+///
+/// 1. **Coarse binning**: creates a grid of `4.0`-unit cells covering the
+///    ortho image extent `(ow·gsd) × (oh·gsd)`, with dimensions
+///    `gw = ceil(ow·gsd / 4) + 1`, `gh = ceil(oh·gsd / 4) + 1`. Each sparse
+///    point `(x, y, z)` is mapped to cell
+///    `(i, j) = (floor((x − x0)/cell), floor((y0 − y)/cell))` and binned
+///    there. Points that fall outside `[0, gw) × [0, gh)` are dropped.
+/// 2. **Per-cell median**: each non-empty cell's height is the **median** of
+///    its `z` values (robust to outliers). Empty cells stay `NaN`.
+/// 3. **Hole filling**: iteratively replaces `NaN` cells with the mean of
+///    their 4-connected non-`NaN` neighbours, for up to `gw + gh` rounds.
+///    This bleeds border values inward so isolated empty regions adjacent to
+///    data get filled; cells that remain unreachable stay `NaN`.
+/// 4. **Bilinear upsampling**: samples the coarse median grid at every
+///    output pixel `(px, py)` using `(gx, gy) = (px·gsd/cell, py·gsd/cell)`.
+///    Output pixels whose 4 surrounding cells are not all finite get `0.0`.
+///
+/// # Parameters
+/// - `sparse`: sparse 3D points as `(x, y, z)`; `x`/`y` in the same world
+///   units as `x0`/`y0`/`gsd`;
+/// - `x0`: world `x` of output pixel `(0, 0)` (top-left);
+/// - `y0`: world `y` of output pixel `(0, 0)` — the binning uses
+///   `(y0 − y) / cell`, so world `y` decreases as the output raster row
+///   index increases (Y-down raster convention);
+/// - `gsd`: ground sample distance of the output raster, in world units per
+///   pixel;
+/// - `ow`, `oh`: output DSM width and height in pixels.
+///
+/// # Returns
+/// - A `Vec<f32>` of length `ow · oh` in row-major order (`dsm[py·ow + px]`),
+///   holding the interpolated surface height. Pixels outside the coarse grid
+///   or whose bilinear neighbourhood still contains `NaN` are `0.0`.
+///
+/// # Notes
+/// - The cell size is hard-coded to `4.0` world units; a different value
+///   requires editing this function;
+/// - `z` values are assumed finite and comparable; a `NaN` in the input
+///   would poison its bin's median (sorting with `partial_cmp().unwrap()`);
+/// - Hole filling is bounded by `gw + gh` rounds — enough for any connected
+///   empty region to be reached from the nearest non-empty cell, but not a
+///   general inpainting routine.
+fn build_dsm(sparse: &[(f64, f64, f64)], x0: f64, y0: f64, gsd: f64, ow: usize, oh: usize) -> Vec<f32> {
+    let cell = 4.0;
+    let gw = ((ow as f64 * gsd) / cell).ceil() as usize + 1;
+    let gh = ((oh as f64 * gsd) / cell).ceil() as usize + 1;
+    let mut grid: Vec<Vec<f64>> = vec![Vec::new(); gw * gh];
+    for &(x, y, z) in sparse {
+        let i = ((x - x0) / cell).floor();
+        let j = ((y0 - y) / cell).floor();
+        if i < 0.0 || j < 0.0 {
+            continue;
+        }
+        let (i, j) = (i as usize, j as usize);
+        if i < gw && j < gh {
+            grid[j * gw + i].push(z);
+        }
+    }
+    let mut med: Vec<f64> = vec![f64::NAN; gw * gh];
+    for (k, g) in grid.iter().enumerate() {
+        if !g.is_empty() {
+            let mut g = g.clone();
+            g.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            med[k] = g[g.len() / 2];
+        }
+    }
+    // 扩散填洞（粗格全空的角落扩散到边界值附近）。
+    for _ in 0..(gw + gh) {
+        let mut next = med.clone();
+        for j in 0..gh {
+            for i in 0..gw {
+                let k = j * gw + i;
+                if med[k].is_nan() {
+                    let mut s = 0.0f64;
+                    let mut n = 0i32;
+                    for (di, dj) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                        let ni = i as isize + di;
+                        let nj = j as isize + dj;
+                        if ni >= 0 && nj >= 0 && (ni as usize) < gw && (nj as usize) < gh {
+                            let nk = nj as usize * gw + ni as usize;
+                            if !med[nk].is_nan() {
+                                s += med[nk];
+                                n += 1;
+                            }
+                        }
+                    }
+                    if n > 0 {
+                        next[k] = s / n as f64;
+                    }
+                }
+            }
+        }
+        med = next;
+    }
+    // 双线性上采样到 ortho 分辨率。
+    let mut dsm = vec![0.0f32; ow * oh];
+    for py in 0..oh {
+        for px in 0..ow {
+            let gx = (px as f64 * gsd) / cell;
+            let gy = (py as f64 * gsd) / cell;
+            let xi = gx.floor() as usize;
+            let yi = gy.floor() as usize;
+            let x2 = (xi + 1).min(gw - 1);
+            let y2 = (yi + 1).min(gh - 1);
+            let fx = gx - xi as f64;
+            let fy = gy - yi as f64;
+            let d00 = med[yi * gw + xi];
+            let d10 = med[yi * gw + x2];
+            let d01 = med[y2 * gw + xi];
+            let d11 = med[y2 * gw + x2];
+            if d00.is_nan() || d10.is_nan() || d01.is_nan() || d11.is_nan() {
+                dsm[py * ow + px] = 0.0;
+            } else {
+                let v = (1.0 - fx) * (1.0 - fy) * d00
+                    + fx * (1.0 - fy) * d10
+                    + (1.0 - fx) * fy * d01
+                    + fx * fy * d11;
+                dsm[py * ow + px] = v as f32;
+            }
+        }
+    }
+    dsm
+}
+
+/// Intersects the camera ray of image pixel `(u, v)` with the plane
+/// `z = ground_z` and returns the world `(x, y)` of the hit point.
+///
+/// # Parameters
+/// - `cam`: camera parameters (rotation `R`, translation `t`, focal length
+///   `f`, principal point `cx`/`cy`), with pixel coordinates in the camera's
+///   own image resolution;
+/// - `u`, `v`: pixel coordinates in the camera image;
+/// - `ground_z`: height of the ground plane in world coordinates.
+///
+/// # Returns
+/// - `Some((x, y))`: world coordinates where the ray hits the plane;
+/// - `None`: the ray is parallel to the plane (`|d_world.z| < 1e-9`) or the
+///   intersection lies behind the camera (`t < 0`).
+///
+/// # Notes
+/// - The pixel is first converted to a direction in camera coordinates as
+///   `((u − cx)/f, (v − cy)/f, 1)`, rotated into world coordinates by
+///   `Rᵀ`, and the camera center is `−Rᵀ t` (i.e. `t` is the world-to-camera
+///   translation, so `C = −Rᵀ t`);
+/// - Rays that never reach the plane (z ≈ 0 direction) or only reach it
+///   behind the camera are rejected rather than returning a bogus point.
+fn pixel_to_ground(cam: &CheapCam, u: f64, v: f64, ground_z: f64) -> Option<(f64, f64)> {
+    let d_cam = Vector3::new((u - cam.cx) / cam.f, (v - cam.cy) / cam.f, 1.0);
+    let r_w = cam.r.transpose();
+    let d_world = r_w * d_cam;
+    let c_world = -(r_w * cam.t);
+    if d_world.z.abs() < 1e-9 {
+        return None;
+    }
+    let t = (ground_z - c_world.z) / d_world.z;
+    if t < 0.0 {
+        return None;
+    }
+    let p = c_world + d_world * t;
+    Some((p.x, p.y))
+}
+
+/// Projects the world point `(wx, wy, ground_z)` into the image of `cam`
+/// and returns its pixel coordinates `(u, v)`.
+///
+/// This is the inverse of `pixel_to_ground`: it transforms the world point
+/// into camera coordinates, applies the pinhole projection, and rejects
+/// points that are behind the camera or fall outside the image bounds.
+///
+/// # Parameters
+/// - `cam`: camera parameters (rotation `R`, translation `t`, focal length
+///   `f`, principal point `cx`/`cy`, image size `w`/`h`), with pixel
+///   coordinates in the camera's own image resolution;
+/// - `wx`, `wy`: world `x`/`y` of the point to project;
+/// - `ground_z`: world `z` of the point (typically the ground plane height,
+///   but any finite `z` works).
+///
+/// # Returns
+/// - `Some((u, v))`: pixel coordinates in `cam`'s image, in `[0, w−1] ×
+///   [0, h−1]`;
+/// - `None` if the point is behind the camera (`xc.z <= 0`) or its
+///   projection falls outside the image bounds:
+///   `u < 0 || v < 0 || u >= w−1 || v >= h−1`.
+///
+/// # Notes
+/// - Camera coordinates are `xc = R · [wx, wy, ground_z]ᵀ + t`, i.e. `t` is
+///   the world-to-camera translation (consistent with `pixel_to_ground`,
+///   which uses camera center `−Rᵀ t`);
+/// - The upper bound check is `>= w−1` / `>= h−1` (not `>= w` / `>= h`),
+///   so the last row/column of pixels is excluded — the bounds check keeps
+///   one pixel of margin from the image border;
+/// - The depth test is `xc.z <= 0.0` (a point exactly on the camera plane
+///   is rejected, avoiding division by zero).
+fn world_to_pixel(cam: &CheapCam, wx: f64, wy: f64, ground_z: f64) -> Option<(f64, f64)> {
+    let xc = cam.r * Vector3::new(wx, wy, ground_z) + cam.t;
+    if xc.z <= 0.0 {
+        return None;
+    }
+    let u = cam.f * xc.x / xc.z + cam.cx;
+    let v = cam.f * xc.y / xc.z + cam.cy;
+    if u < 0.0 || v < 0.0 || u >= cam.w as f64 - 1.0 || v >= cam.h as f64 - 1.0 {
+        return None;
+    }
+    Some((u, v))
+}
+
+/// 中位数（会排序传入切片；切片须非空）。
+fn median_slice(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+/// Separable 5-tap binomial blur (≈ a Gaussian with σ ≈ 1), used as the
+/// blur input for an unsharp mask.
+///
+/// # Algorithm
+/// Applies the 1D kernel `[1, 4, 6, 4, 1] / 16` horizontally, then vertically.
+/// Out-of-bounds taps are simply dropped (the kernel is truncated at the
+/// image borders rather than clamped or reflected), and the remaining taps
+/// are still divided by `16`, so border pixels are slightly darker than the
+/// interior equivalent.
+///
+/// # Parameters
+/// - `src`: input image samples in row-major order (`src[y * w + x]`),
+///   length `w * h`;
+/// - `w`: image width in pixels;
+/// - `h`: image height in pixels.
+///
+/// # Returns
+/// - A new image buffer of the same shape (`w * h`, row-major) containing the
+///   blurred result. Allocates two `f32` buffers of size `w * h`.
+///
+/// # Notes
+/// - The 5-tap binomial kernel is `[1, 4, 6, 4, 1] / 16`, whose variance is
+///   1 sample, i.e. ≈ a unit-σ Gaussian; it is the standard cheap
+///   approximation used inside unsharp masks;
+/// - Because out-of-bounds taps are dropped without renormalizing, the
+///   effective kernel mass at the 1-2 pixel border is < 1. If exact
+///   brightness preservation near borders matters, use `gaussian5` only in
+///   the interior, or renormalize per-pixel.
+fn gaussian5(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut tmp = vec![0.0f32; w * h];
+    let mut dst = vec![0.0f32; w * h];
+    // 水平
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 6.0 * src[row + x];
+            if x >= 1 {
+                acc += 4.0 * src[row + x - 1];
+            }
+            if x >= 2 {
+                acc += src[row + x - 2];
+            }
+            if x + 1 < w {
+                acc += 4.0 * src[row + x + 1];
+            }
+            if x + 2 < w {
+                acc += src[row + x + 2];
+            }
+            tmp[row + x] = acc / 16.0;
+        }
+    }
+    // 垂直
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 6.0 * tmp[row + x];
+            if y >= 1 {
+                acc += 4.0 * tmp[row - w + x];
+            }
+            if y >= 2 {
+                acc += tmp[row - 2 * w + x];
+            }
+            if y + 1 < h {
+                acc += 4.0 * tmp[row + w + x];
+            }
+            if y + 2 < h {
+                acc += tmp[row + 2 * w + x];
+            }
+            dst[row + x] = acc / 16.0;
+        }
+    }
+    dst
+}
+
+/// Applies an unsharp mask to an RGB image in place:
+///
+///   out = in + amount × (in − gaussian5(in))
+///
+/// per channel, with the result clamped to `[0, 255]` and rounded back to
+/// `u8`. A suggested `amount` range is 0.3–0.7.
+///
+/// # Algorithm
+/// 1. Split the `RgbImage` into three `f32` planes (R, G, B).
+/// 2. For each plane, compute a 5-tap binomial blur via `gaussian5` and add
+///    `amount × (original − blurred)` back to the original.
+/// 3. Clamp each channel to `[0, 255]`, round to the nearest integer, and
+///    write the result back into `img`.
+///
+/// # Parameters
+/// - `img`: RGB image to sharpen, modified in place;
+/// - `amount`: sharpening strength. `0.0` is a no-op; suggested range is
+///   0.3–0.7. Larger values amplify noise and edge halos.
+///
+/// # Returns
+/// - Nothing; `img` is mutated in place.
+///
+/// # Notes
+/// - Each channel is processed independently (no luminance-preserving
+///   weighting), so strong `amount` values can introduce per-channel
+///   clipping / color fringes at high-contrast edges;
+/// - The unsharp mask relies on `gaussian5`'s border behavior: its
+///   unnormalized edge kernel means border pixels have slightly less blur
+///   weight, but since the mask is `in − blur`, the effect is a mild
+///   border-contrast boost rather than a brightness shift;
+/// - Internally allocates three `w * h` `f32` planes plus the `gaussian5`
+///   temporaries (two more `w * h` buffers per channel pass).
+fn unsharp_mask(img: &mut RgbImage, amount: f32) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let n = w * h;
+    let mut planes: [Vec<f32>; 3] = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    for (i, px) in img.pixels().enumerate() {
+        planes[0][i] = px[0] as f32;
+        planes[1][i] = px[1] as f32;
+        planes[2][i] = px[2] as f32;
+    }
+    for c in 0..3 {
+        let blur = gaussian5(&planes[c], w, h);
+        for i in 0..n {
+            let v = planes[c][i] + amount * (planes[c][i] - blur[i]);
+            planes[c][i] = v.clamp(0.0, 255.0);
+        }
+    }
+    for (i, px) in img.pixels_mut().enumerate() {
+        px[0] = planes[0][i].round() as u8;
+        px[1] = planes[1][i].round() as u8;
+        px[2] = planes[2][i].round() as u8;
+    }
+}
+
+/// Generates a simplified orthophoto `ortho_cheap.png` and returns whether the
+/// file was successfully written.
+///
+/// # Algorithm
+///
+/// 1. **Load inputs**: read cheap camera poses via `load_cheap_cams` and
+///    sparse 3D points via `load_sparse_points`. The ground height `ground_z`
+///    is the median `z` of the sparse points (or `0.0` if there are none).
+/// 2. **Scale estimation**: compute camera centers `C = −Rᵀt`, median
+///    flight altitude `median_alt = median(|C.z − ground_z|)`, median focal
+///    length `median_f`, and the natural ground sample distance
+///    `natural_gsd = median_alt / median_f`.
+/// 3. **World bounding box**: take the sparse point-cloud `x`/`y` extent,
+///    falling back to the camera-center extent if the sparse cloud is
+///    missing/degenerate. Add a 20-unit margin. (Using camera centers with
+///    a large margin would pull in oblique/nodata edge regions and produce
+///    bad data.)
+/// 4. **GSD cap**: choose `gsd = max(natural_gsd, long_side / 5000)` so the
+///    longer side of the ortho image is at most ~5000 px.
+/// 5. **Ortho grid**: `ow × oh` pixels, top-left at `(xmin, ymax)`, `y`
+///    decreasing southward (Y-down raster convention).
+/// 6. **Coarse DSM**: build a coarse DSM via `build_dsm` so that pixels are
+///    back-projected at local surface height instead of a single ground
+///    plane (terrain relief can be ~80 units). `z_min`/`z_max` bound the
+///    valid DSM heights and are used to compute each camera's ground
+///    footprint.
+/// 7. **Per-camera accumulation**: for each camera, take its image corners
+///    projected to both `z_min` and `z_max` to get the ground footprint in
+///    the ortho grid; for every grid pixel in that footprint, use the local
+///    DSM height to back-project the pixel into the camera (`world_to_pixel`),
+///    sample the image color, and accumulate it weighted by
+///    `cos⁴(incidence) × radial_falloff²` — a near-nadir, near-principal-
+///    point pixel dominates, while oblique/edge pixels barely contribute.
+///    This reduces ghosting from roof-height mismatches.
+/// 8. **Normalize**: divide accumulated RGB by the weight sum per pixel;
+///    pixels with zero total weight stay black.
+/// 9. **Sharpen**: apply an unsharp mask with `amount = 0.5` to enhance
+///    building edges, then save to `out.ortho_cheap_png()`.
+///
+/// # Parameters
+/// - `paths`: input image file paths; passed to `load_cheap_cams` to match
+///   pose entries and read image dimensions;
+/// - `out`: project output paths; provides `camera_poses_json()` (read),
+///   `sparse_ply()` (read), and `ortho_cheap_png()` (write target).
+///
+/// # Returns
+/// - `true` if the ortho image was saved (the `save` result is currently
+///   ignored — see `# Notes`);
+/// - `false` if no camera poses could be loaded, or the sparse/bbox extent
+///   is degenerate after fallback.
+///
+/// # Notes
+/// - The `image.save(...)` return value is discarded (`let _ = ...`), so
+///   `true` does not strictly guarantee the file was written; it only
+///   means the pipeline reached the save call;
+/// - The 20-unit bbox margin and the `5000`-px long-side cap are hard-coded;
+/// - The local DSM height is used for back-projection but the `z_local <= 0`
+///   test treats `0.0` as "no data" — consistent with `build_dsm`'s
+///   out-of-range sentinel, so valid terrain at exactly `z = 0` would be
+///   skipped;
+/// - Per-pixel color is sampled from the nearest integer pixel
+///   (`u.round()`, `v.round()`), clamped to the image bounds, so
+///   sub-pixel resampling is not performed (cheap-ortho trade-off).
+fn generate_cheap_ortho(paths: &[String], out: &crate::types::Paths) -> bool {
+    let cams = load_cheap_cams(paths, out);
+    if cams.is_empty() {
+        return false;
+    }
+    let sparse = load_sparse_points(out);
+    let ground_z = if sparse.is_empty() {
+        0.0
+    } else {
+        let mut zs: Vec<f64> = sparse.iter().map(|p| p.2).collect();
+        median_slice(&mut zs)
+    };
+
+    // 1) 相机中心 + 航高/焦距（先算 GSD 相关量）。
+    let centers: Vec<Vector3<f64>> = cams.iter().map(|c| -(c.r.transpose() * c.t)).collect();
+    let mut alts: Vec<f64> = centers.iter().map(|c| (c.z - ground_z).abs().max(1.0)).collect();
+    let median_alt = median_slice(&mut alts);
+    let mut fs: Vec<f64> = cams.iter().map(|c| c.f).collect();
+    let median_f = median_slice(&mut fs);
+    let natural_gsd = median_alt / median_f.max(1.0);
+
+    // 2) 世界 bbox：sparse 点云 x/y 范围 + 小余量（20m，覆盖建筑边缘）。
+    //    sparse 覆盖真实场景；相机中心 + 大余量会把边缘斜视/无高度数据区也圈进来 → 异常数据。
+    let mut cxmin = f64::MAX;
+    let mut cxmax = f64::MIN;
+    let mut cymin = f64::MAX;
+    let mut cymax = f64::MIN;
+    for c in &centers {
+        cxmin = cxmin.min(c.x);
+        cxmax = cxmax.max(c.x);
+        cymin = cymin.min(c.y);
+        cymax = cymax.max(c.y);
+    }
+    let mut sxmin = f64::MAX;
+    let mut sxmax = f64::MIN;
+    let mut symin = f64::MAX;
+    let mut symax = f64::MIN;
+    for &(x, y, _) in &sparse {
+        sxmin = sxmin.min(x);
+        sxmax = sxmax.max(x);
+        symin = symin.min(y);
+        symax = symax.max(y);
+    }
+    // sparse 缺失/退化时退回相机中心范围。
+    if !sxmin.is_finite() || sxmax - sxmin < 1.0 || symax - symin < 1.0 {
+        sxmin = cxmin;
+        sxmax = cxmax;
+        symin = cymin;
+        symax = cymax;
+    }
+    if !sxmin.is_finite() || sxmax - sxmin < 1.0 {
+        return false;
+    }
+    let margin = 20.0;
+    let xmin = sxmin - margin;
+    let xmax = sxmax + margin;
+    let ymin = symin - margin;
+    let ymax = symax + margin;
+
+    // 3) GSD 封顶 ~5000px 长边。
+    let long_side = (xmax - xmin).max(ymax - ymin);
+    let gsd = natural_gsd.max(long_side / 5000.0);
+
+    // 4) 正射网格（左上角 (xmin, ymax)，y 向南递减）。
+    let ow = ((xmax - xmin) / gsd).ceil() as usize;
+    let oh = ((ymax - ymin) / gsd).ceil() as usize;
+    let (x0, y0) = (xmin, ymax);
+    println!(
+        "  [cheap_ortho] grid {}x{} gsd={:.3} m/px ({} cams, {} pts)",
+        ow, oh, gsd, cams.len(), sparse.len()
+    );
+    let n = ow * oh;
+    let mut rsum = vec![0.0f32; n];
+    let mut gsum = vec![0.0f32; n];
+    let mut bsum = vec![0.0f32; n];
+    let mut wsum = vec![0.0f32; n];
+
+    // 4.5) 粗 DSM：按局部高度投影，而非单一地面平面（地形起伏 ~80m）。
+    let dsm = build_dsm(&sparse, x0, y0, gsd, ow, oh);
+    let mut z_min = ground_z;
+    let mut z_max = ground_z;
+    for &z in &dsm {
+        if z > 0.0 {
+            z_min = z_min.min(z as f64);
+            z_max = z_max.max(z as f64);
+        }
+    }
+
+    // 5) 逐相机把可见区像素反投影到图像取色，按正对度加权累加（越斜视越不参与，缓解错位糊）。
+    for (ci, cam) in cams.iter().enumerate() {
+        let Ok(img) = image::open(&cam.path) else {
+            continue;
+        };
+        let img = img.to_rgb8();
+        let (iw, ih) = (img.width(), img.height());
+        println!("  [cheap_ortho] camera {}/{} ({}x{})", ci + 1, cams.len(), iw, ih);
+        let cc = centers[ci];
+        let half_w = cam.w as f64 * 0.5;
+        let half_h = cam.h as f64 * 0.5;
+
+        // 本相机图像角点 → 地面（z_min/z_max 两个极端）→ 正射 bbox。
+        let mut cxmin = f64::MAX;
+        let mut cxmax = f64::MIN;
+        let mut cymin = f64::MAX;
+        let mut cymax = f64::MIN;
+        let (w, h) = (cam.w as f64, cam.h as f64);
+        for (u, v) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)] {
+            for z in [z_min, z_max] {
+                if let Some((x, y)) = pixel_to_ground(cam, u, v, z) {
+                    cxmin = cxmin.min(x);
+                    cxmax = cxmax.max(x);
+                    cymin = cymin.min(y);
+                    cymax = cymax.max(y);
+                }
+            }
+        }
+        if !cxmin.is_finite() {
+            continue;
+        }
+        let px0 = (((cxmin - x0) / gsd).floor() as isize).max(0) as usize;
+        let px1 = (((cxmax - x0) / gsd).ceil() as usize).min(ow);
+        let py0 = (((y0 - cymax) / gsd).floor() as isize).max(0) as usize;
+        let py1 = (((y0 - cymin) / gsd).ceil() as usize).min(oh);
+
+        for py in py0..py1 {
+            for px in px0..px1 {
+                let z_local = dsm[py * ow + px] as f64;
+                if z_local <= 0.0 {
+                    continue;
+                }
+                let wx = x0 + px as f64 * gsd;
+                let wy = y0 - py as f64 * gsd;
+                if let Some((u, v)) = world_to_pixel(cam, wx, wy, z_local) {
+                    // 正对度权重 = cos⁴(入射角) × 图像中心径向衰减²。
+                    // 相机中心越在表面点正上方、像素离主点越近，权重越大；斜视/图边相机几乎不参与，
+                    // 从而削弱因屋顶高度错导致的错位平均（房区糊）。平地区正对相机权重本就占优，变化很小。
+                    let ddx = wx - cc.x;
+                    let ddy = wy - cc.y;
+                    let ddz = z_local - cc.z;
+                    let dist = (ddx * ddx + ddy * ddy + ddz * ddz).sqrt();
+                    if dist < 1e-6 {
+                        continue;
+                    }
+                    let cos_inc = (cc.z - z_local) / dist;
+                    let c2 = cos_inc * cos_inc;
+                    let dx = (u - cam.cx) / half_w;
+                    let dy = (v - cam.cy) / half_h;
+                    let r2 = dx * dx + dy * dy;
+                    let falloff = (1.0 - r2.min(1.0)).max(0.0);
+                    let wgt = c2 * c2 * falloff * falloff;
+                    if wgt <= 0.0 {
+                        continue;
+                    }
+                    let (ui, vi) = (u.round() as u32, v.round() as u32);
+                    let p = img.get_pixel(ui.min(iw - 1), vi.min(ih - 1));
+                    let idx = py * ow + px;
+                    let wf = wgt as f32;
+                    rsum[idx] += p[0] as f32 * wf;
+                    gsum[idx] += p[1] as f32 * wf;
+                    bsum[idx] += p[2] as f32 * wf;
+                    wsum[idx] += wf;
+                }
+            }
+        }
+    }
+
+    // 6) 归一化（按权重和）→ RgbImage。
+    let mut image = RgbImage::new(ow as u32, oh as u32);
+    for (idx, p) in image.pixels_mut().enumerate() {
+        if wsum[idx] > 0.0 {
+            let w = wsum[idx];
+            p[0] = (rsum[idx] / w) as u8;
+            p[1] = (gsum[idx] / w) as u8;
+            p[2] = (bsum[idx] / w) as u8;
+        } else {
+            p[0] = 0;
+            p[1] = 0;
+            p[2] = 0;
+        }
+    }
+
+    // 7) 锐化：unsharp mask（原图 + amount×(原图 − 高斯模糊)），提房区边缘。
+    unsharp_mask(&mut image, 0.5);
+
+    println!("  cheap ortho {}x{} @ gsd={:.4} m/px (ground_z={:.1})", ow, oh, gsd, ground_z);
+    let _ = image.save(out.ortho_cheap_png());
+    true
+}
+
+/// 简化正射独立入口：SfM 之后直接用相机位姿 + sparse 点云拼一张快速正射（无需 mesh/dense），
+/// 写 `ortho_cheap.png`，供快速预览。不依赖 MVS/网格。
+pub fn run_cheap_ortho(paths: &[String], out: &crate::types::Paths) {
+    if !generate_cheap_ortho(paths, out) {
+        eprintln!("  [cheap_ortho] 无相机位姿或 sparse 点云，跳过（请先跑 -stage=sfm）");
+    }
+}

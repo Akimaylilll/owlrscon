@@ -23,8 +23,14 @@ use std::time::Instant;
 /// @param dir  图像目录路径，如"./images"
 /// @return     排序后的图像文件绝对路径列表
 fn load_image_paths(dir: &str) -> Vec<String> {
-    let mut paths: Vec<String> = fs::read_dir(dir)
-        .expect("Failed to read images directory")
+    let read_dir = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            eprintln!("Failed to read images directory '{}': {}", dir, e);
+            return Vec::new();
+        }
+    };
+    let mut paths: Vec<String> = read_dir
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let path = entry.path();
@@ -50,6 +56,7 @@ enum Stage {
     Tracks,
     Coverage,
     Sfm,
+    CheapOrtho,
     Mvs,
     Mesh,
     Texture,
@@ -57,8 +64,8 @@ enum Stage {
     All,
 }
 
-/// 解析 -submodels 参数为原始整数（默认 0 = 自动）：<=0 自动按每子模型上限算个数、
-/// 1 单模型、>=2 手动指定 N 个子模型。非法值回退 0（自动）。
+/// 解析 -submodels 参数为原始整数：<=0 自动按每子模型上限算个数、1 单模型、
+/// >=2 手动指定 N 个子模型。非法值回退 0（自动）。
 fn parse_submodels(s: &str) -> i64 {
     s.parse::<i64>().unwrap_or_else(|_| {
         eprintln!("Invalid -submodels '{}' (expect integer), defaulting to 0 (auto)", s);
@@ -73,6 +80,7 @@ fn parse_stage(s: &str) -> Stage {
         "tracks" | "track" => Stage::Tracks,
         "coverage" => Stage::Coverage,
         "sfm" => Stage::Sfm,
+        "cheap_ortho" | "ortho_cheap" | "quick_ortho" => Stage::CheapOrtho,
         "mvs" => Stage::Mvs,
         "mesh" | "obj" => Stage::Mesh,
         "texture" | "tex" => Stage::Texture,
@@ -106,20 +114,48 @@ fn parse_args() -> (String, i32, Stage, String, bool, i64) {
     let mut force = false;
     let mut submodels: i64 = 0;
 
+    // 需要取值的选项；其余（-force/-f）是布尔开关，不吞下一个参数。
+    fn takes_value(key: &str) -> bool {
+        matches!(
+            key,
+            "-dir" | "-out" | "-output" | "-o" | "-first_octave" | "-stage" | "-submodels"
+        )
+    }
+
     let args: Vec<String> = std::env::args().collect();
-    for arg in args.iter().skip(1) {
-        let (key, value) = match arg.split_once('=') {
-            Some((k, v)) => (k, Some(v)),
-            None => (arg.as_str(), None),
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].trim();
+        // 归一化："-dir=x" / "-dir=" / "-dir" 都归成 key="-dir"。cargo 在 Windows 下转发
+        // `--` 后的参数时可能把 "-dir=./images" 拆成 "-dir=" 与 "./images" 两个 token，
+        // 此时 "-dir=" 的值为空，值落在了下一个 token 上，下面统一补回。
+        let (key, mut value): (&str, Option<String>) = if let Some(k) = arg.strip_suffix('=') {
+            (k, None)
+        } else {
+            match arg.split_once('=') {
+                Some((k, v)) => (k.trim(), Some(v.trim().to_string())),
+                None => (arg, None),
+            }
         };
+
+        // 需要取值但 value 缺失/为空时，若下一个 token 不是 -flag，则把它当作值吞掉。
+        if takes_value(key) && value.as_deref().map_or(true, |v| v.is_empty()) {
+            if i + 1 < args.len() {
+                let next = args[i + 1].trim();
+                if !next.is_empty() && !next.starts_with('-') {
+                    value = Some(next.to_string());
+                    i += 1;
+                }
+            }
+        }
 
         match key {
             "-dir" => match value {
-                Some(v) => dir = v.to_string(),
+                Some(v) => dir = v,
                 None => eprintln!("Missing value for -dir"),
             },
             "-out" | "-output" | "-o" => match value {
-                Some(v) => out = v.to_string(),
+                Some(v) => out = v,
                 None => eprintln!("Missing value for -out"),
             },
             "-first_octave" => match value {
@@ -132,18 +168,19 @@ fn parse_args() -> (String, i32, Stage, String, bool, i64) {
                 None => eprintln!("Missing value for -first_octave"),
             },
             "-stage" => match value {
-                Some(v) => stage = parse_stage(v),
+                Some(v) => stage = parse_stage(&v),
                 None => eprintln!("Missing value for -stage"),
             },
             "-force" | "-f" => force = true,
             "-submodels" => match value {
-                Some(v) => submodels = parse_submodels(v),
+                Some(v) => submodels = parse_submodels(&v),
                 None => eprintln!("Missing value for -submodels"),
             },
             other => {
                 eprintln!("Unknown argument: {}", other);
             }
         }
+        i += 1;
     }
 
     (dir, first_octave, stage, out, force, submodels)
@@ -183,7 +220,14 @@ fn build_mesh_from_dense_ply(out: &Paths) {
 fn main() {
     let total_start = Instant::now();
 
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    println!("[args-raw] {:?}", raw_args);
+
     let (image_dir, first_octave, stage, out_dir, force, submodels) = parse_args();
+    println!(
+        "[args] stage={:?} submodels={} force={} dir={} out={}",
+        stage, submodels, force, image_dir, out_dir
+    );
 
     backend::init();
 
@@ -237,6 +281,17 @@ fn main() {
         run_incremental_sfm(&matches, &features, &tracks, &paths, &out, submodels);
     }
     if stage <= Stage::Sfm {
+        let total_elapsed = total_start.elapsed();
+        println!("\nTotal time: {:.2}s", total_elapsed.as_secs_f32());
+        return;
+    }
+
+    // 简化正射（cheap ortho）：SfM 之后直接用位姿 + sparse 点云粗 DSM 快速拼一张 top-down
+    // 正射（无需 MVS/mesh），写 ortho_cheap.png。`-stage=cheap_ortho` 到此为止。
+    if stage >= Stage::CheapOrtho {
+        crate::ortho::run_cheap_ortho(&paths, &out);
+    }
+    if stage <= Stage::CheapOrtho {
         let total_elapsed = total_start.elapsed();
         println!("\nTotal time: {:.2}s", total_elapsed.as_secs_f32());
         return;
