@@ -2896,8 +2896,47 @@ impl Sfm {
         features: &[ImageFeatures],
     ) -> bool {
         self.reg_trials[img] += 1;
-
         let corrs = self.collect_2d3d(tracks, features, img);
+        self.register_pnp(img, &corrs, !self.has_prior_focal)
+    }
+
+    // 合并后仅估计缺失相机的外参，保持共享焦距和原有位姿不变。
+    fn recover_missing_images(
+        &mut self,
+        tracks: &[Track],
+        features: &[ImageFeatures],
+        index: &HashMap<(usize, usize), Vec<(usize, usize)>>,
+        paths: &[String],
+    ) {
+        let mut pending: Vec<_> = (0..self.num_images)
+            .filter(|&i| self.cameras[i].is_none() && !self.filtered[i])
+            .collect();
+        while !pending.is_empty() {
+            let before = pending.len();
+            pending.retain(|&img| {
+                // 跨簇轨迹可能未建点，只用已注册视角三角化。
+                self.triangulate_image(img, tracks, features, index);
+                let corrs = self.collect_2d3d(tracks, features, img);
+                let ok = self.register_pnp(img, &corrs, false);
+                println!("  Recovery PnP [{}] {}: {} correspondences, {}",
+                    img, paths[img], corrs.len(), if ok { "registered" } else { "failed" });
+                if ok {
+                    self.triangulate_image(img, tracks, features, index);
+                }
+                !ok
+            });
+            if pending.len() == before {
+                break;
+            }
+        }
+    }
+
+    fn register_pnp(
+        &mut self,
+        img: usize,
+        corrs: &[(usize, Vector3<f64>, f64, f64)],
+        refine_focal: bool,
+    ) -> bool {
         if corrs.len() < ABS_POSE_MIN_NUM_INLIERS {
             return false;
         }
@@ -2918,7 +2957,6 @@ impl Sfm {
             1.0,
         );
 
-        let refine_focal = !self.has_prior_focal;
         let (pose, f_refined, _mask) = match estimate_absolute_pose(
             &pts3d,
             &pts2d,
@@ -5723,26 +5761,7 @@ pub(crate) fn run_incremental_sfm(
         n_sub
     );
 
-    // 补注册：暂禁用（怀疑其 grow_sub_model 触发的 BA 把尺度重新缩塌，见 2026-11-17 诊断）。
-    // 原逻辑：清零未注册图 reg_trials，在合并后的完整模型上再跑一轮增量注册捡回边缘图。
-    // let unregistered_before: usize = (0..sfm.num_images)
-    //     .filter(|&img| sfm.cameras[img].is_none())
-    //     .count();
-    // if unregistered_before > 0 {
-    //     for img in 0..sfm.num_images {
-    //         if sfm.cameras[img].is_none() {
-    //             sfm.reg_trials[img] = 0;
-    //         }
-    //     }
-    //     grow_sub_model(&mut sfm, &index, features, tracks, paths);
-    //     let unregistered_after: usize = (0..sfm.num_images)
-    //         .filter(|&img| sfm.cameras[img].is_none())
-    //         .count();
-    //     println!(
-    //         "  Post-merge re-registration: {} -> {} unregistered",
-    //         unregistered_before, unregistered_after
-    //     );
-    // }
+    sfm.recover_missing_images(tracks, features, &index, paths);
 
     let registered = sfm.num_registered();
     println!(
@@ -6251,36 +6270,7 @@ fn save_sparse_reconstruction(
     // 温和过滤：只删明显飞散/孤立的假点（重复纹理假 track），保留地面与房子。
     let _ = filter_gentle_outliers(&mut valid_pts);
 
-    // 规定到所有图像中心点（相机中心）包围盒 + FOV 余量的正射范围内：相机覆盖区外的点删掉。
-    {
-        let mut cmin = Vector3::new(f64::MAX, f64::MAX, f64::MAX);
-        let mut cmax = Vector3::new(f64::MIN, f64::MIN, f64::MIN);
-        let mut cam_n = 0usize;
-        for cam in sfm.cameras.iter().flatten() {
-            let c = cam.r.transpose() * (-cam.t);
-            cmin = cmin.inf(&c);
-            cmax = cmax.sup(&c);
-            cam_n += 1;
-        }
-        if cam_n > 0 {
-            // 只保留相机中心包围盒以内的数据（多视角覆盖区）；包围盒外只有边缘相机单视角
-            // 看到、精度无保证，直接删。不加 FOV 余量。
-            let margin = 0.0;
-            let before = valid_pts.len();
-            valid_pts.retain(|(p, _, _, _)| {
-                p.x >= cmin.x - margin && p.x <= cmax.x + margin
-                    && p.y >= cmin.y - margin && p.y <= cmax.y + margin
-            });
-            let removed = before - valid_pts.len();
-            if removed > 0 {
-                println!(
-                    "  Ortho-range filter: {} pts removed (outside camera bbox)",
-                    removed
-                );
-            }
-        }
-    }
-
+    // 多视角三角化点可以位于航线外侧，保留这些点供 MVS 估计覆盖范围。
     if valid_pts.is_empty() {
         println!("No valid 3D points");
         return;

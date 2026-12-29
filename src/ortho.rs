@@ -502,24 +502,7 @@ fn generate_ortho(cams: &[Cam], verts: &[Vector3<f64>], tris: &[[usize; 3]], out
     }
     center /= verts.len() as f64;
 
-    // 约束正射范围到相机中心包围盒（多视角覆盖区），包围盒外的网格顶点不纳入 extent。
-    {
-        let (mut cxmin, mut cxmax, mut cymin, mut cymax) =
-            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-        for c in cams {
-            cxmin = cxmin.min(c.center.x);
-            cxmax = cxmax.max(c.center.x);
-            cymin = cymin.min(c.center.y);
-            cymax = cymax.max(c.center.y);
-        }
-        if cxmin <= cxmax && cymin <= cymax {
-            xmin = xmin.max(cxmin);
-            xmax = xmax.min(cxmax);
-            ymin = ymin.max(cymin);
-            ymax = ymax.min(cymax);
-        }
-    }
-
+    // 以实际网格为准，保留航线外侧有多视角支持的地物。
     // GSD：逐相机在场景中心处的像素尺度 d/f，取中位数（≈ 原始图像分辨率）。
     let mut gsds: Vec<f64> = Vec::with_capacity(nc);
     for c in cams {

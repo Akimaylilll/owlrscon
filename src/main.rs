@@ -106,12 +106,13 @@ fn is_newer_than(a: &str, b: &str) -> bool {
     }
 }
 
-fn parse_args() -> (String, i32, Stage, String, bool, i64) {
+fn parse_args() -> (String, i32, Stage, String, bool, i64, bool) {
     let mut dir = String::from("./images");
     let mut out = String::from("./out");
     let mut first_octave: i32 = 0;
     let mut stage = Stage::Mvs;
     let mut force = false;
+    let mut from_dense = false;
     let mut submodels: i64 = 0;
 
     // 需要取值的选项；其余（-force/-f）是布尔开关，不吞下一个参数。
@@ -171,6 +172,7 @@ fn parse_args() -> (String, i32, Stage, String, bool, i64) {
                 Some(v) => stage = parse_stage(&v),
                 None => eprintln!("Missing value for -stage"),
             },
+            "-from_dense" => from_dense = true,
             "-force" | "-f" => force = true,
             "-submodels" => match value {
                 Some(v) => submodels = parse_submodels(&v),
@@ -183,38 +185,23 @@ fn parse_args() -> (String, i32, Stage, String, bool, i64) {
         i += 1;
     }
 
-    (dir, first_octave, stage, out, force, submodels)
+    (dir, first_octave, stage, out, force, submodels, from_dense)
 }
 
 /// 从 dense.ply（稠密点云）重建网格 → mesh.obj。
-/// 只用 dense 做主表面源。不用 sparse 补边：sparse 在 dense 覆盖区外（图像右侧）只有少量
-/// 低质量点，硬补会把 mesh/ortho 撑出一块「异常数据」。dense 内部的覆盖空洞由 DSM 的
-/// 扩散填洞补平。
-fn build_mesh_from_dense_ply(out: &Paths) {
-    let mut pts: Vec<(f64, f64, f64)> = Vec::new();
-    if let Ok(ply) = std::fs::read_to_string(out.dense_ply()) {
-        for line in ply.lines().skip(10) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 {
-                if let (Ok(x), Ok(y), Ok(z)) = (parts[0].parse(), parts[1].parse(), parts[2].parse())
-                {
-                    pts.push((x, y, z));
-                }
-            }
-        }
-    }
+fn build_mesh_from_dense_ply(out: &Paths, paths: &[String]) {
+    let t_load = std::time::Instant::now();
+    let (pts, colors) = crate::mesh::load_ply(&out.dense_ply());
+    println!(
+        "  [timing] 读 dense.ply {} 点 {:.1}s",
+        pts.len(),
+        t_load.elapsed().as_secs_f32()
+    );
     if pts.is_empty() {
         eprintln!("dense.ply 为空或不存在");
         return;
     }
-    println!("\n===== Building mesh from {} dense points =====", pts.len());
-
-    let opts = crate::mesh::DsmOptions {
-        max_side: 160,
-        fill_radius: 3,
-        min_pts: 1,
-    };
-    crate::mesh::build_mesh_dsm(&pts, None, &opts, &out.mesh_obj());
+    crate::mesh::build(&pts, colors.as_deref(), paths, out);
 }
 
 fn main() {
@@ -223,17 +210,32 @@ fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     println!("[args-raw] {:?}", raw_args);
 
-    let (image_dir, first_octave, stage, out_dir, force, submodels) = parse_args();
+    let (image_dir, first_octave, stage, out_dir, force, submodels, from_dense) = parse_args();
     println!(
         "[args] stage={:?} submodels={} force={} dir={} out={}",
         stage, submodels, force, image_dir, out_dir
     );
 
-    backend::init();
-
     let out = Paths::new(&out_dir);
     out.ensure_dirs();
 
+    if from_dense {
+        if stage < Stage::Mesh || !std::path::Path::new(&out.dense_ply()).is_file() {
+            eprintln!("-from_dense 需要现有 dense.ply 和 -stage=mesh/texture/ortho/all");
+            std::process::exit(2);
+        }
+        let paths = if stage == Stage::Mesh && !std::path::Path::new(&image_dir).is_dir() {
+            Vec::new()
+        } else {
+            load_image_paths(&image_dir)
+        };
+        if stage != Stage::Mesh && paths.is_empty() {
+            eprintln!("找不到原始影像");
+            std::process::exit(2);
+        }
+        return run_mesh_stages(out, paths, stage, force, total_start);
+    }
+    backend::init();
     let paths = load_image_paths(&image_dir);
     if paths.is_empty() {
         eprintln!("No images found in {} directory", image_dir);
@@ -312,8 +314,18 @@ fn main() {
         return;
     }
 
+    run_mesh_stages(out, paths, stage, force, total_start);
+}
+
+fn run_mesh_stages(out: Paths, paths: Vec<String>, stage: Stage, force: bool, total_start: Instant) {
     // `-stage=mesh` / `-stage=texture` / `-stage=all`：MVS 之后接着做网格重建。
-    build_mesh_from_dense_ply(&out);
+    // mesh.obj 比 dense.ply 新 → 网格已是最新，跳过。`-force` 强制重跑。
+    let mesh_fresh = !force && is_newer_than(&out.mesh_obj(), &out.dense_ply());
+    if mesh_fresh {
+        println!("  [skip] Mesh: mesh.obj 已是最新（-force 强制重跑）");
+    } else {
+        build_mesh_from_dense_ply(&out, &paths);
+    }
     if stage <= Stage::Mesh {
         let total_elapsed = total_start.elapsed();
         println!("\nTotal time: {:.2}s", total_elapsed.as_secs_f32());
@@ -322,12 +334,31 @@ fn main() {
 
     // 贴图与正射影像相互独立，都只依赖 mesh 阶段产物（mesh.obj + 相机 + 深度图），
     // 按 stage 显式调度，互不依赖：-stage=texture 只贴图、-stage=ortho 只正射、-stage=all 都做。
+    // 各自产物比输入新（mesh.obj + camera_poses.json）→ 跳过；`-force` 强制重跑。
     match stage {
-        Stage::Texture | Stage::All => crate::texture::run_texture(&paths, &out),
+        Stage::Texture | Stage::All => {
+            let tex_fresh = !force
+                && is_newer_than(&out.mesh_textured_glb(), &out.mesh_obj())
+                && is_newer_than(&out.mesh_textured_glb(), &out.camera_poses_json());
+            if tex_fresh {
+                println!("  [skip] Texture: mesh_textured.glb 已是最新（-force 强制重跑）");
+            } else {
+                crate::texture::run_texture(&paths, &out);
+            }
+        }
         _ => {}
     }
     match stage {
-        Stage::Ortho | Stage::All => crate::ortho::run_ortho(&paths, &out),
+        Stage::Ortho | Stage::All => {
+            let ortho_fresh = !force
+                && is_newer_than(&out.ortho_tif(), &out.mesh_obj())
+                && is_newer_than(&out.ortho_tif(), &out.camera_poses_json());
+            if ortho_fresh {
+                println!("  [skip] Ortho: ortho.tif 已是最新（-force 强制重跑）");
+            } else {
+                crate::ortho::run_ortho(&paths, &out);
+            }
+        }
         _ => {}
     }
     let total_elapsed = total_start.elapsed();
