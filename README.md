@@ -1,232 +1,85 @@
-<p align="center">
-  <img src="docs/ortho.png" alt="owlrscon banner" width="100%">
-</p>
+# owlrscon
 
-<h1 align="center">owlrscon</h1>
+[中文说明](README.zh.md)
 
-<p align="center">
-  <strong>A cross-platform photogrammetry pipeline in Rust, built on cubecl.</strong>
-  <br>
-  Turn a set of unordered aerial photos into camera poses, a sparse point cloud, a dense point cloud,
-  a 3D mesh, a textured mesh, and a true orthophoto — automatically.
-</p>
+**Windows · Linux · macOS** — Turn overlapping aerial photos into a textured 3D model and a true orthophoto. Built in Rust with [CubeCL](https://github.com/tracel-ai/cubecl).
 
-<p align="center">
-  <a href="#license"><img src="https://img.shields.io/badge/license-BSD--3--Clause-blue.svg" alt="License: BSD-3-Clause"></a>
-  <img src="https://img.shields.io/badge/language-Rust-orange.svg" alt="Language: Rust">
-  <img src="https://img.shields.io/badge/backend-cubecl-purple.svg" alt="Backend: cubecl">
-  <img src="https://img.shields.io/badge/status-WIP-red.svg" alt="Status: WIP (development)">
-</p>
+## Platform support
 
-<p align="center">
-  <a href="README.zh.md">中文说明</a>
-</p>
+| Platform | Default GPU backend (`wgpu`) | Optional CUDA |
+| --- | --- | --- |
+| Windows | NVIDIA, AMD, Intel | NVIDIA |
+| Linux | NVIDIA, AMD, Intel | NVIDIA |
+| macOS | Apple Silicon via Metal | Unavailable |
 
----
+`wgpu` is the best-tested backend. CUDA and the CPU fallback have seen less testing.
 
-## ⚠️ Development status
+CubeCL lets the same GPU kernels run across graphics APIs. The pipeline detects available memory and adjusts concurrency to fit the memory budget. On Apple Silicon, the CPU and GPU share system memory.
 
-> **This project is still under active development and is NOT production-ready.**
-> The robustness, reconstruction accuracy, and outputs have not been systematically validated for
-> professional surveying / engineering use. Do not use it for production tasks that require
-> guaranteed measurement accuracy.
+## Sample reconstruction
 
----
+Of **101 aerial photos**, 96 were registered. The model below is rendered from `out/mesh_textured.glb`. The point clouds and shaded mesh use the same viewing angle.
 
-## About
+![Textured model of the village and surrounding fields](docs/textured_mesh.png)
 
-**owlrscon** is a photogrammetry reconstruction pipeline written in **Rust**, built on
-[**cubecl**](https://github.com/tracel-ai/cubecl). Starting from a set of unordered, overlapping
-aerial photos, it automatically performs the full reconstruction chain:
+| Sparse cloud · red dots mark cameras | Dense cloud | Shaded mesh |
+| --- | --- | --- |
+| ![Sparse cloud](docs/sfm_sparse.png) | ![Dense cloud](docs/mvs_dense.png) | ![Mesh](docs/mesh.png) |
 
-```
-features → matches → tracks → incremental SfM → dense MVS → mesh → texture → ortho
-```
+| Stage | Output in `out/` | Sample result |
+| --- | --- | --- |
+| Incremental SfM and bundle adjustment | `camera_poses.json`, `sparse.ply` | 4,087 scene points and 96 camera positions |
+| Multi-view depth estimation and fusion | `dense.ply` | 10,820,321 points |
+| Surface reconstruction | `mesh.obj` | 1,282,126 vertices and 2,559,311 triangles |
+| UV texture mapping | `mesh_textured.glb` | 648 MB, 24 embedded textures |
+| True orthophoto | `ortho.tif` | 6,800 × 9,412 pixels, 192 MB |
 
-```mermaid
-flowchart LR
-    IMG[images] --> F[SIFT features]
-    F --> M[matches]
-    M --> T[tracks]
-    T --> S[SfM<br>incremental + BA]
-    S --> MV[MVS<br>depth maps + fusion]
-    MV --> ME[3D mesh]
-    ME --> TX[texture]
-    ME --> OR[ortho]
-```
+<details>
+<summary>View the true orthophoto (downsampled from out/ortho.tif)</summary>
 
-| Stage | Description | Output |
-|---|---|---|
-| `features` | SIFT feature extraction (GPU, via sift-cubecl) | feature descriptors |
-| `matches` | pair-wise image feature matching | match pairs |
-| `tracks` | multi-view track construction | tracks |
-| `coverage` | coverage-graph visualization | `coverage_graph.png` |
-| `sfm` | incremental Structure-from-Motion + bundle adjustment (BA) | `camera_poses.json`, `sparse.ply` |
-| `mvs` | dense multi-view stereo: depth estimation + fusion | `dense.ply`, depth-map cache |
-| `mesh` | surface reconstruction → 3D triangle mesh with vertex colors | `mesh.obj` |
-| `texture` | UV atlas texturing → single textured model | `mesh_textured.glb` |
-| `ortho` | true orthophoto (pull sampling + depth-map occlusion) | `ortho.tif` (GeoTIFF), `ortho_preview.png` |
+![True orthophoto](docs/ortho.png)
 
----
+</details>
 
-## Results
+## Quick start
 
-The previews below come from a single aerial dataset (101 images, a ~14.9 × 11.4 m scene).
-The raw demo images and intermediate files (`images/`, `*.ply`, `*.obj`, …) are gitignored;
-only the previews under `docs/` are kept in the repo.
-
-### 1. SfM — sparse point cloud
-
-<p align="center">
-  <img src="docs/sfm_sparse.png" width="70%" alt="SfM sparse point cloud">
-  <br><em>Sparse point cloud (<code>sparse.ply</code>, 46,847 points) with photo-derived colors,
-  reconstructed by incremental SfM.</em>
-</p>
-
-### 2. MVS — dense point cloud
-
-<p align="center">
-  <img src="docs/mvs_dense.png" width="70%" alt="MVS dense point cloud">
-  <br><em>Dense point cloud (<code>dense.ply</code>, 245,884 points) after multi-view depth-map fusion.</em>
-</p>
-
-### 3. Mesh — 3D triangle mesh
-
-<p align="center">
-  <img src="docs/mesh.png" width="80%" alt="3D triangle mesh">
-  <br><em>3D triangle mesh (<code>mesh.obj</code>, 50,437 vertices / 97,690 triangles) with vertex colors,
-  shown as a tilted 2.5D view with relief shading.</em>
-</p>
-
-### 4. Textured mesh
-
-<p align="center">
-  <img src="docs/textured_mesh.png" width="80%" alt="Textured mesh">
-  <br><em>Textured mesh (<a href="mesh_textured.glb"><code>mesh_textured.glb</code></a>, ~35 MB) with the
-  UV-atlas photo texture — open the file on GitHub for an interactive 3D view.</em>
-</p>
-
-### 5. Ortho — true orthophoto
-
-<p align="center">
-  <img src="docs/ortho.png" width="85%" alt="True orthophoto">
-  <br><em>True orthophoto (<code>ortho.tif</code>, GeoTIFF, local coordinate system).</em>
-</p>
-
----
-
-## Why cubecl
-
-All GPU compute in this project (SIFT, Census matching, dense depth estimation, fusion, …) is
-written with **cubecl**: a `#[cube]` kernel is **written once** and compiles to multiple backends —
-no need to maintain separate kernel sources per GPU / API.
-
-| Backend | Under the hood | Notes |
-|---|---|---|
-| `wgpu` (default) | WGSL → Vulkan / DX12 / Metal | cross-platform; NVIDIA / AMD / Intel / Apple |
-| `cuda` | CUDA | NVIDIA only (Windows / Linux) |
-| `cpu` | pure Rust | any-platform fallback, no GPU required |
-
-On top of that, the project pays special attention to **GPU memory safety** (one of its design
-priorities):
-
-- automatic VRAM probing: DXGI on Windows, `/sys/class/drm` on Linux, unified-memory on macOS;
-- parallelism throttled by a per-task memory budget, so it won't OOM on 4 GB → 128 GB GPUs;
-- automatic recovery from device loss (TDR / driver reset).
-
-> ⚠️ The actively-tested path is `wgpu`; the `cuda` / `cpu` backends are wired up but less
-> thoroughly verified.
-
----
-
-## Platform & GPU support matrix
-
-| OS | NVIDIA | AMD | Intel | Apple M-series |
-|---|---|---|---|---|
-| **Windows** | ✅ wgpu · ✅ CUDA | ✅ wgpu | ✅ wgpu | — |
-| **Linux** | ✅ wgpu · ✅ CUDA | ✅ wgpu | ✅ wgpu | — |
-| **macOS** | ⚠️ wgpu (Metal, legacy) · ❌ CUDA | ⚠️ wgpu (Metal, legacy) | ⚠️ wgpu (Metal, legacy) | ✅ wgpu (Metal, unified memory) |
-
-Legend:
-
-- ✅ **Supported** — backend available, compiles and runs;
-- ⚠️ **Theoretically supported** — wgpu can go through Metal, but that hardware is discontinued and less verified;
-- ❌ **Not supported** — CUDA no longer supports macOS;
-- `wgpu` is the default backend (Vulkan / DX12 / Metal); `cuda` needs an NVIDIA GPU + CUDA; `cpu` is a pure-Rust fallback available on any platform.
-
-> **Note**: Apple Silicon (M-series) is a unified-memory architecture, so the memory budget treats
-> VRAM ≈ system RAM.
-
----
-
-## Build & run
-
-Prerequisites: Rust (edition 2024). The default backend is `wgpu`.
+Install Rust with edition 2024 support, place your photos in `images/`, then run the full pipeline from the project root.
 
 ```bash
-# default (wgpu, cross-platform)
-cargo build --release
-
-# NVIDIA CUDA backend
-cargo build --release --no-default-features --features cuda
-
-# CPU fallback (no GPU required)
-cargo build --release --no-default-features --features cpu
+cargo run --release -- -dir=./images -out=./out -stage=all
 ```
 
-Put your aerial photos in `./images`, then pick a stage:
+## Running individual stages
+
+The pipeline extracts SIFT features, matches image pairs and links observations across views before estimating camera poses. Use `-stage` to choose how far to run. The default is `mvs`.
+
+| Stage | When to use it |
+| --- | --- |
+| `features`, `matches`, `tracks`, `coverage` | Inspect feature matching or image coverage before reconstruction. |
+| `sfm`, `cheap_ortho` | Check camera poses or generate `ortho_cheap.png` from sparse points without waiting for MVS. |
+| `mvs`, `mesh` | Stop at the dense cloud or triangle mesh. |
+| `texture`, `ortho`, `all` | Generate the textured model, true orthophoto or both. |
+
+The pipeline reuses up-to-date outputs. Use `-force` to recompute stages or `-first_octave` to change the starting SIFT octave (default `0`).
 
 ```bash
-# full pipeline
-cargo run --release -- -dir=./images -stage=all
+# Quick orthophoto from the sparse reconstruction
+cargo run --release -- -stage=cheap_ortho
 
-# stop after a stage
-cargo run --release -- -dir=./images -stage=sfm
-cargo run --release -- -dir=./images -stage=mvs      # default
-cargo run --release -- -dir=./images -stage=mesh
-cargo run --release -- -dir=./images -stage=texture
-cargo run --release -- -dir=./images -stage=ortho
+# Rebuild the mesh from an existing out/dense.ply
+cargo run --release -- -from_dense -stage=mesh
 ```
 
-CLI arguments:
+## Alternative backends
 
-| Argument | Default | Description |
-|---|---|---|
-| `-dir` | `./images` | image directory |
-| `-first_octave` | `0` | SIFT first octave |
-| `-stage` | `mvs` | `features` / `matches` / `tracks` / `coverage` / `sfm` / `mvs` / `mesh` / `texture` / `ortho` / `all` |
+```bash
+# NVIDIA CUDA
+cargo run --release --no-default-features --features cuda -- -stage=all
 
----
-
-## Project structure
-
-```
-src/
-├── backend.rs    # cubecl backend selection, VRAM probing, parallelism throttling, device-loss recovery
-├── matching.rs   # feature extraction (sift-cubecl) and pair-wise matching
-├── tracks.rs     # multi-view track construction and coverage graph
-├── sfm.rs        # incremental SfM + bundle adjustment (BA)
-├── mvs.rs        # dense depth estimation + multi-view fusion (dense.ply)
-├── mesh.rs       # surface reconstruction → mesh.obj
-├── texture.rs    # UV atlas texturing → mesh_textured.glb
-├── ortho.rs      # true orthophoto (GeoTIFF)
-└── main.rs       # entry point and -stage dispatch
+# CPU
+cargo run --release --no-default-features --features cpu -- -stage=all
 ```
 
----
+> Under active development. Accuracy has not been validated for professional surveying.
 
-## License
-
-This project is licensed under the [BSD 3-Clause License](LICENSE).
-
-Copyright (c) 2026, Akimaylilll.
-
----
-
-## AI-assisted development
-
-This project was **developed with AI assistance (Claude)** — from the overall architecture and the
-`#[cube]` GPU kernels to the implementation and debugging of each pipeline stage (SfM / MVS / mesh /
-texture / ortho). Most of the code was written with AI assistance and then iteratively verified and
-corrected by a human on real data, covering GPU-memory safety, cross-machine determinism, and
-artifact removal.
+[BSD 3-Clause License](LICENSE) · Developed with assistance from Claude.
